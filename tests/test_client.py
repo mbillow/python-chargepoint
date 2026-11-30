@@ -10,6 +10,7 @@ from python_chargepoint import ChargePoint
 from python_chargepoint.client import (
     COOKIE_DOMAIN,
     COULOMB_SESSION,
+    USER_AGENT,
     _COULOMB_SESSION_MAX_AGE,
 )
 from python_chargepoint.global_config import GlobalConfiguration
@@ -883,3 +884,26 @@ async def test_start_session(
     new = await authenticated_client.start_charging_session(device_id=1)
     assert new.session_id == 1
     assert "Successfully confirmed start command." in caplog.text
+
+
+async def test_create_sends_default_user_agent(aioresponses, global_config_json: dict):
+    aioresponses.post(DISCOVERY_API, status=200, payload=global_config_json)
+
+    client = await ChargePoint.create("test")
+    try:
+        call = aioresponses.requests[("POST", URL(DISCOVERY_API))][0]
+        assert call.kwargs["headers"]["user-agent"] == USER_AGENT
+    finally:
+        await client.close()
+
+
+async def test_create_sends_custom_user_agent(aioresponses, global_config_json: dict):
+    custom = "my-integration/1.0 (+https://example.com)"
+    aioresponses.post(DISCOVERY_API, status=200, payload=global_config_json)
+
+    client = await ChargePoint.create("test", user_agent=custom)
+    try:
+        call = aioresponses.requests[("POST", URL(DISCOVERY_API))][0]
+        assert call.kwargs["headers"]["user-agent"] == custom
+    finally:
+        await client.close()

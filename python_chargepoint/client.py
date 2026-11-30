@@ -61,11 +61,12 @@ class ChargePoint:
         username: str,
         coulomb_token: str = "",
         session: Optional[aiohttp.ClientSession] = None,
+        user_agent: Optional[str] = None,
     ):
         self._username = username
         self._user_id: Optional[int] = None
         self._global_config: GlobalConfiguration
-        self._request_headers = {"user-agent": USER_AGENT}
+        self._request_headers = {"user-agent": user_agent or USER_AGENT}
         self._owns_session = session is None
 
         if session is not None:
@@ -82,8 +83,9 @@ class ChargePoint:
         username: str,
         coulomb_token: str = "",
         session: Optional[aiohttp.ClientSession] = None,
+        user_agent: Optional[str] = None,
     ) -> ChargePoint:
-        client = cls(username, coulomb_token, session)
+        client = cls(username, coulomb_token, session, user_agent=user_agent)
         client._global_config = await client._get_configuration(username)
         if coulomb_token:
             await client._init_account_parameters()
