@@ -66,7 +66,11 @@ class ChargePoint:
         self._username = username
         self._user_id: Optional[int] = None
         self._global_config: GlobalConfiguration
-        self._request_headers = {"user-agent": user_agent or USER_AGENT}
+        # With no user_agent, send no User-Agent header so aiohttp's own
+        # default (e.g. "Python/3.12 aiohttp/3.13.3") is used.
+        self._request_headers: dict[str, str] = {}
+        if user_agent is not None:
+            self._request_headers["user-agent"] = user_agent
         self._owns_session = session is None
 
         if session is not None:

@@ -886,13 +886,16 @@ async def test_start_session(
     assert "Successfully confirmed start command." in caplog.text
 
 
-async def test_create_sends_default_user_agent(aioresponses, global_config_json: dict):
+async def test_create_without_user_agent_sends_no_library_user_agent(
+    aioresponses, global_config_json: dict
+):
     aioresponses.post(DISCOVERY_API, status=200, payload=global_config_json)
 
     client = await ChargePoint.create("test")
     try:
         call = aioresponses.requests[("POST", URL(DISCOVERY_API))][0]
-        assert call.kwargs["headers"]["user-agent"] == USER_AGENT
+        assert "user-agent" not in call.kwargs["headers"]
+        assert USER_AGENT not in call.kwargs["headers"].values()
     finally:
         await client.close()
 
