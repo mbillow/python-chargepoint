@@ -61,11 +61,13 @@ class ChargePoint:
         username: str,
         coulomb_token: str = "",
         session: Optional[aiohttp.ClientSession] = None,
+        user_agent: Optional[str] = None,
     ):
         self._username = username
         self._user_id: Optional[int] = None
         self._global_config: GlobalConfiguration
-        self._request_headers = {"user-agent": USER_AGENT}
+        self._user_agent = user_agent or USER_AGENT
+        self._request_headers = {"user-agent": self._user_agent}
         self._owns_session = session is None
 
         if session is not None:
@@ -82,8 +84,9 @@ class ChargePoint:
         username: str,
         coulomb_token: str = "",
         session: Optional[aiohttp.ClientSession] = None,
+        user_agent: Optional[str] = None,
     ) -> ChargePoint:
-        client = cls(username, coulomb_token, session)
+        client = cls(username, coulomb_token, session, user_agent)
         client._global_config = await client._get_configuration(username)
         if coulomb_token:
             await client._init_account_parameters()
@@ -204,7 +207,9 @@ class ChargePoint:
         _LOGGER.debug(
             "Attempting client login (%s) with user: %s", login_url, self._username
         )
-        async with self._session.post(login_url, json=request) as login:
+        async with self._session.post(
+            login_url, json=request, headers={"user-agent": self._user_agent}
+        ) as login:
             cookie_morsel = login.cookies.get(COULOMB_SESSION)
             if login.status == 200 and cookie_morsel:
                 self._set_coulomb_token(cookie_morsel.value)
@@ -236,7 +241,11 @@ class ChargePoint:
             self._global_config.endpoints.portal_domain_endpoint
             / "index.php/nghelper/getSession"
         )
-        async with self._session.get(url, cookies={SSO_SESSION: sso_jwt}) as response:
+        async with self._session.get(
+            url,
+            cookies={SSO_SESSION: sso_jwt},
+            headers={"user-agent": self._user_agent},
+        ) as response:
             cookie_morsel = response.cookies.get(COULOMB_SESSION)
             if response.status == 200 and cookie_morsel:
                 self._set_coulomb_token(cookie_morsel.value)
