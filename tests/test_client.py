@@ -10,6 +10,7 @@ from python_chargepoint import ChargePoint
 from python_chargepoint.client import (
     COOKIE_DOMAIN,
     COULOMB_SESSION,
+    USER_AGENT,
     _COULOMB_SESSION_MAX_AGE,
 )
 from python_chargepoint.global_config import GlobalConfiguration
@@ -883,3 +884,47 @@ async def test_start_session(
     new = await authenticated_client.start_charging_session(device_id=1)
     assert new.session_id == 1
     assert "Successfully confirmed start command." in caplog.text
+
+
+def _sent_user_agents(aioresponses) -> list[str]:
+    return [
+        call.kwargs["headers"]["user-agent"]
+        for calls in aioresponses.requests.values()
+        for call in calls
+    ]
+
+
+@pytest.mark.parametrize(
+    "user_agent,expected",
+    [(None, USER_AGENT), ("custom-agent/1.0", "custom-agent/1.0")],
+)
+async def test_user_agent_used_on_all_requests(
+    aioresponses,
+    global_config_json: dict,
+    global_config: GlobalConfiguration,
+    account_json: dict,
+    user_agent,
+    expected,
+):
+    coulomb_token = "rAnDomBaSe64EnCodEdDaTaToKeNrAnDomBaSe64EnCodEdD#D???????#RNA-US"
+    aioresponses.post(DISCOVERY_API, status=200, payload=global_config_json)
+    aioresponses.post(
+        f"{global_config.endpoints.sso_endpoint}v1/user/login",
+        status=200,
+        headers={
+            "Set-Cookie": f"coulomb_sess={coulomb_token}; Domain=.chargepoint.com; Path=/"
+        },
+    )
+    aioresponses.get(
+        f"{global_config.endpoints.accounts_endpoint}v1/driver/profile/user",
+        status=200,
+        payload=account_json,
+    )
+
+    client = await ChargePoint.create("test", user_agent=user_agent)
+    await client.login_with_password("demo")
+
+    agents = _sent_user_agents(aioresponses)
+    assert len(agents) == 3  # discovery, login, account profile
+    assert set(agents) == {expected}
+    await client.close()
