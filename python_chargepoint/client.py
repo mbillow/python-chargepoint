@@ -297,10 +297,13 @@ class ChargePoint:
     @_require_login
     async def get_vehicles(self) -> List[ElectricVehicle]:
         _LOGGER.debug("Listing vehicles")
-        response = await self._request(
-            "GET",
-            self._global_config.endpoints.accounts_endpoint / "v1/driver/vehicle",
-        )
+        accounts = self._global_config.endpoints.accounts_endpoint
+        # v2 returns everything v1 does, plus the live state (charge level,
+        # range, odometer) of vehicles linked in the ChargePoint app.
+        response = await self._request("GET", accounts / "v2/driver/vehicle")
+        if response.status == 404:
+            await response.release()
+            response = await self._request("GET", accounts / "v1/driver/vehicle")
 
         await self._raise_for_status(response, "Failed to retrieve EVs.")
         evs = await response.json()

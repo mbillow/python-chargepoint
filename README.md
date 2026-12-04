@@ -89,6 +89,14 @@ evs = await client.get_vehicles()
 for ev in evs:
     print(f"{ev.year} {ev.make} {ev.model}")  # "2023 Polestar 2"
     print(f"  AC: {ev.charging_speed} kW  DC: {ev.dc_charging_speed} kW")
+
+    # Only set for vehicles linked in the ChargePoint app (connected car).
+    # Values the link does not report are None; distances are in kilometres.
+    if ev.vehicle_state:
+        print(ev.vehicle_state.state_of_charge)  # 57.0 (%)
+        print(ev.vehicle_state.range_km)         # 185.0
+        print(ev.vehicle_state.odometer_km)      # 129634.0
+        print(ev.vehicle_state.charge_limit)     # 100.0 (%)
 ```
 
 ---

@@ -176,6 +176,35 @@ def electric_vehicle_json():
 
 
 @pytest.fixture
+def connected_vehicle_json(electric_vehicle_json: dict):
+    """A vehicle linked in the ChargePoint app, as v2/driver/vehicle returns it."""
+    return {
+        **electric_vehicle_json,
+        "id": 4242,
+        "nickname": "Testmobile",
+        "integrationSource": "SMART_CAR",
+        "vehicleState": {
+            "vehicleId": "00000000-0000-4000-8000-000000000000",
+            "location": {
+                "latitude": 12.5,
+                "longitude": -45.25,
+                "locationType": "LAST_PARKED",
+            },
+            "odometer": {"value": 129634.0},
+            "battery": {
+                "stateOfCharge": 57.0,
+                "nominalCapacity": {"source": "USER_SELECTED", "capacity": 82.0},
+                "range": 185.0,
+            },
+            "chargeLimits": {
+                "activeLimit": 100.0,
+                "values": [{"type": "GLOBAL", "limit": 100.0}],
+            },
+        },
+    }
+
+
+@pytest.fixture
 def account_json():
     return {
         "user": {
