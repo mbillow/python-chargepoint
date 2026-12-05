@@ -336,7 +336,41 @@ async def test_client_get_vehicles(
     aioresponses, authenticated_client: ChargePoint, electric_vehicle_json: dict
 ):
     aioresponses.get(
-        f"{authenticated_client.global_config.endpoints.accounts_endpoint}v1/driver/vehicle",
+        f"{authenticated_client.global_config.endpoints.accounts_endpoint}v2/driver/vehicle",
+        status=200,
+        payload=[electric_vehicle_json],
+    )
+
+    evs = await authenticated_client.get_vehicles()
+    assert len(evs) == 1
+    assert evs[0].color == "Green"
+    assert evs[0].vehicle_state is None
+
+
+async def test_client_get_vehicles_with_state(
+    aioresponses, authenticated_client: ChargePoint, connected_vehicle_json: dict
+):
+    aioresponses.get(
+        f"{authenticated_client.global_config.endpoints.accounts_endpoint}v2/driver/vehicle",
+        status=200,
+        payload=[connected_vehicle_json],
+    )
+
+    evs = await authenticated_client.get_vehicles()
+    assert len(evs) == 1
+    assert evs[0].integration_source == "SMART_CAR"
+    assert evs[0].vehicle_state is not None
+    assert evs[0].vehicle_state.state_of_charge == 57.0
+    assert evs[0].vehicle_state.odometer_km == 129634.0
+
+
+async def test_client_get_vehicles_falls_back_to_v1(
+    aioresponses, authenticated_client: ChargePoint, electric_vehicle_json: dict
+):
+    accounts = authenticated_client.global_config.endpoints.accounts_endpoint
+    aioresponses.get(f"{accounts}v2/driver/vehicle", status=404)
+    aioresponses.get(
+        f"{accounts}v1/driver/vehicle",
         status=200,
         payload=[electric_vehicle_json],
     )
@@ -350,7 +384,7 @@ async def test_client_get_vehicles_failure(
     aioresponses, authenticated_client: ChargePoint
 ):
     aioresponses.get(
-        f"{authenticated_client.global_config.endpoints.accounts_endpoint}v1/driver/vehicle",
+        f"{authenticated_client.global_config.endpoints.accounts_endpoint}v2/driver/vehicle",
         status=500,
     )
 

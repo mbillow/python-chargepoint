@@ -26,28 +26,75 @@ class _CamelModel(_BaseModel):
     )
 
 
+class VehicleLocation(_CamelModel):
+    """Last known position of a connected vehicle."""
+
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    location_type: str = ""
+
+
+class VehicleState(_BaseModel):
+    """Live state of a vehicle that is linked in the ChargePoint app.
+
+    Only present for vehicles with a connected-car link (``integration_source``
+    on the vehicle, e.g. ``SMART_CAR``). Any value the link does not report is
+    ``None``. Distances are in kilometres, whatever unit the account displays.
+    """
+
+    vehicle_id: str = ""
+    state_of_charge: Optional[float] = None
+    range_km: Optional[float] = None
+    battery_capacity: Optional[float] = None
+    odometer_km: Optional[float] = None
+    charge_limit: Optional[float] = None
+    location: Optional[VehicleLocation] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def flatten_nested(cls, data: dict) -> dict:
+        battery = data.get("battery") or {}
+        return {
+            "vehicle_id": data.get("vehicleId") or "",
+            "state_of_charge": battery.get("stateOfCharge"),
+            "range_km": battery.get("range"),
+            "battery_capacity": (battery.get("nominalCapacity") or {}).get("capacity"),
+            "odometer_km": (data.get("odometer") or {}).get("value"),
+            "charge_limit": (data.get("chargeLimits") or {}).get("activeLimit"),
+            "location": data.get("location"),
+        }
+
+
 class ElectricVehicle(_BaseModel):
+    id: int = 0
     make: str = ""
     model: str = ""
+    nickname: str = ""
     primary_vehicle: bool = False
     color: str = ""
     image_url: str = ""
     year: int = 0
     charging_speed: float = 0.0
     dc_charging_speed: float = 0.0
+    integration_source: str = ""
+    vehicle_state: Optional[VehicleState] = None
 
     @model_validator(mode="before")
     @classmethod
     def flatten_nested(cls, data: dict) -> dict:
         return {
+            "id": data.get("id", 0),
             "make": data.get("make", {}).get("name", ""),
             "model": data.get("model", {}).get("name", ""),
+            "nickname": data.get("nickname") or "",
             "primary_vehicle": data.get("primaryVehicle", False),
             "color": data.get("modelYearColor", {}).get("colorName", ""),
             "image_url": data.get("modelYearColor", {}).get("imageUrl", ""),
             "year": data.get("modelYear", {}).get("year", 0),
             "charging_speed": data.get("modelYear", {}).get("chargingSpeed", 0.0),
             "dc_charging_speed": data.get("modelYear", {}).get("dcChargingSpeed", 0.0),
+            "integration_source": data.get("integrationSource") or "",
+            "vehicle_state": data.get("vehicleState"),
         }
 
 

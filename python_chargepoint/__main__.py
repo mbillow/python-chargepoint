@@ -144,6 +144,16 @@ async def vehicles(ctx) -> None:
                 click.echo(f"  Color:    {ev.color}")
                 click.echo(f"  AC Speed: {ev.charging_speed} kW")
                 click.echo(f"  DC Speed: {ev.dc_charging_speed} kW")
+                state = ev.vehicle_state
+                if state:
+                    if state.state_of_charge is not None:
+                        click.echo(f"  Battery:  {state.state_of_charge:.0f}%")
+                    if state.range_km is not None:
+                        click.echo(f"  Range:    {state.range_km:.0f} km")
+                    if state.odometer_km is not None:
+                        click.echo(f"  Odometer: {state.odometer_km:.0f} km")
+                    if state.charge_limit is not None:
+                        click.echo(f"  Limit:    {state.charge_limit:.0f}%")
     except CommunicationError as e:
         click.echo(f"Error: {e.message}", err=True)
         sys.exit(1)
