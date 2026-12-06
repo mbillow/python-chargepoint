@@ -184,3 +184,26 @@ async def test_get_charging_session_no_pricing_spec_id(
 
     session = await authenticated_client.get_charging_session(session_id=1)
     assert session.pricing_spec_id == 0
+    assert session.state_reason is None
+
+
+async def test_get_charging_session_state_reason(
+    aioresponses, authenticated_client: ChargePoint, charging_status_json: dict
+):
+    reason = "The charger detected an issue and paused your session."
+    payload = {
+        **charging_status_json,
+        "current_charging": "fault",
+        "state_reason": reason,
+    }
+
+    aioresponses.post(
+        authenticated_client.global_config.endpoints.internal_api_gateway_endpoint
+        / "driver-bff/v1/sessions/1",
+        status=200,
+        payload={"charging_status": payload},
+    )
+
+    session = await authenticated_client.get_charging_session(session_id=1)
+    assert session.charging_state == "fault"
+    assert session.state_reason == reason
