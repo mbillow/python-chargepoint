@@ -133,7 +133,7 @@ class ChargePoint:
         return self._global_config
 
     async def _request(self, method: str, url: URL, **kwargs) -> aiohttp.ClientResponse:
-        _LOGGER.debug("[%s] %s", method, url)
+        _LOGGER.debug("ChargePoint request method=%s host=%s", method, url.host)
         headers = {**self._request_headers, **kwargs.pop("headers", {})}
         response = await self._session.request(method, url, headers=headers, **kwargs)
 
@@ -144,8 +144,6 @@ class ChargePoint:
             self._set_coulomb_token(refreshed.value)
 
         _LOGGER.debug("Status: %d", response.status)
-        _LOGGER.debug("Request Headers: %s", response.request_info.headers)
-        _LOGGER.debug("Response Headers: %s", response.headers)
 
         if response.status == 401:
             await response.release()
@@ -157,11 +155,11 @@ class ChargePoint:
                 body = await response.json(content_type=None)
                 if "url" in body:
                     raise DatadomeCaptcha(
-                        body["url"], f"[{method}] {url} blocked by Datadome."
+                        body["url"], "Request blocked by Datadome."
                     )
             except Exception:
                 pass
-            raise CommunicationError(response, f"FORBIDDEN: [{method}] {url}")
+            raise CommunicationError(response, "ChargePoint request forbidden")
 
         return response
 
@@ -169,12 +167,7 @@ class ChargePoint:
         self, response: aiohttp.ClientResponse, message: str
     ) -> None:
         if response.status != 200:
-            text = await response.text()
-            _LOGGER.error(
-                "status_code=%s err=%s",
-                response.status,
-                text,
-            )
+            _LOGGER.error("%s (HTTP %s)", message, response.status)
             raise CommunicationError(response=response, message=message)
 
     async def _init_account_parameters(self):
@@ -182,9 +175,7 @@ class ChargePoint:
         self._user_id = account.user.user_id
         if account.user.username != self._username:
             _LOGGER.warning(
-                "Username used for discovery (%s) does not match session (%s), using value from session.",
-                self._username,
-                account.user.username,
+                "ChargePoint discovery username differs from the account username",
             )
             self._username = account.user.username
 
@@ -206,9 +197,7 @@ class ChargePoint:
             "username": self._username,
             "password": password,
         }
-        _LOGGER.debug(
-            "Attempting client login (%s) with user: %s", login_url, self._username
-        )
+        _LOGGER.debug("Attempting ChargePoint password login")
         async with self._session.post(
             login_url, json=request, headers={"user-agent": self._user_agent}
         ) as login:
@@ -230,11 +219,7 @@ class ChargePoint:
                 except Exception:
                     pass
 
-            _LOGGER.error(
-                "Failed to get auth token! status_code=%s err=%s",
-                login.status,
-                await login.text(),
-            )
+            _LOGGER.error("ChargePoint password login failed (HTTP %s)", login.status)
             raise LoginError(login, "Failed to authenticate to ChargePoint!")
 
     async def login_with_sso_session(self, sso_jwt: str) -> None:
@@ -270,7 +255,7 @@ class ChargePoint:
         self._user_id = None
 
     async def _get_configuration(self, username: str) -> GlobalConfiguration:
-        _LOGGER.debug("Discovering account region for username %s", username)
+        _LOGGER.debug("Discovering ChargePoint account region")
         request = {"username": username}
         response = await self._request("POST", DISCOVERY_API, json=request)
         await self._raise_for_status(
