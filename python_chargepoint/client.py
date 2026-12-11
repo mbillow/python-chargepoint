@@ -123,6 +123,8 @@ class ChargePoint:
             self._session.cookie_jar.update_cookies(
                 cookie, response_url=URL(f"https://account{COOKIE_DOMAIN}/")
             )
+            if "cp-session-token" in self._request_headers:
+                self._request_headers["cp-session-token"] = parsed
         else:
             raise ValueError("empty session token provided")
 

@@ -216,19 +216,25 @@ async def test_request_refreshes_coulomb_token(
     account_json: dict,
     global_config: GlobalConfiguration,
 ):
-    """Server returns coulomb_sess with Max-Age=7200 on every response.
-    _request must re-set it without expiry so the cookie is never evicted."""
-    new_token = "rEfReSheDbAsE64EnCodEdDaTaToKeNrEfReSheDbAsE64En#D???????#RNA-US"
+    """A server cookie rotation updates the next authenticated request header."""
+    old_token = authenticated_client.coulomb_token
+    new_token = "refreshed-session#D?RNA-US"
+    url = global_config.endpoints.accounts_endpoint / "v1/driver/profile/user"
     aioresponses.get(
-        f"{global_config.endpoints.accounts_endpoint}v1/driver/profile/user",
+        url,
         status=200,
         payload=account_json,
-        headers={"Set-Cookie": f"coulomb_sess={new_token}; Max-Age=7200; Path=/"},
+        headers={"Set-Cookie": "coulomb_sess=refreshed-session%23D%3FRNA-US; Path=/"},
     )
+    aioresponses.get(url, status=200, payload=account_json)
 
     await authenticated_client.get_account()
-
     assert authenticated_client.coulomb_token == new_token
+    await authenticated_client.get_account()
+
+    rotating_request, next_request = aioresponses.requests[("GET", url)][-2:]
+    assert rotating_request.kwargs["headers"]["cp-session-token"] == old_token
+    assert next_request.kwargs["headers"]["cp-session-token"] == new_token
 
 
 async def test_client_login_with_password_datadome(
