@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from time import time
 from typing import List, Optional
 from functools import wraps
 from importlib.metadata import version, PackageNotFoundError
@@ -29,6 +31,16 @@ from .exceptions import (
     DatadomeCaptcha,
 )
 from .session import ChargingSession
+from .web_auth import (
+    KEEPALIVE_INTERVAL,
+    RenewalError,
+    RenewalRequired,
+    RenewalUnavailable,
+    WebRenewalConfig,
+    WebSessionState,
+    _refresh_web_session,
+    _valid_endpoint,
+)
 from .constants import _LOGGER, DISCOVERY_API
 from . import __name__ as MODULE_NAME
 
@@ -69,6 +81,14 @@ class ChargePoint:
         self._user_agent = user_agent or USER_AGENT
         self._request_headers = {"user-agent": self._user_agent}
         self._owns_session = session is None
+        self._web: WebRenewalConfig | None = None
+        self._keepalive: asyncio.Task[None] | None = None
+        self._renewal: asyncio.Task[None] | None = None
+        self._web_gate = asyncio.Condition()
+        self._active_requests = 0
+        self._web_generation = 0
+        self._web_error: RenewalRequired | None = None
+        self._closed = False
 
         if session is not None:
             self._session = session
@@ -85,16 +105,47 @@ class ChargePoint:
         coulomb_token: str = "",
         session: Optional[aiohttp.ClientSession] = None,
         user_agent: Optional[str] = None,
+        *,
+        web_renewal: WebRenewalConfig | None = None,
     ) -> ChargePoint:
-        client = cls(username, coulomb_token, session, user_agent)
-        client._global_config = await client._get_configuration(username)
-        if coulomb_token:
-            await client._init_account_parameters()
+        client = cls(
+            username, coulomb_token if web_renewal is None else "", session, user_agent
+        )
+        try:
+            client._global_config = await client._get_configuration(username)
+            if web_renewal is not None:
+                client._web = web_renewal
+                client._set_coulomb_token(web_renewal.state.coulomb_token)
+                await client._init_account_parameters()
+                if client.user_id != web_renewal.state.account_id:
+                    error = RenewalRequired(
+                        "ChargePoint Web session belongs to a different account"
+                    )
+                    await client._report_web_failure(error)
+                    raise error
+                client._keepalive = asyncio.create_task(client._keep_web_session())
+            elif coulomb_token:
+                await client._init_account_parameters()
+        except BaseException:
+            await client.close()
+            raise
         return client
 
     async def close(self) -> None:
-        if self._owns_session:
-            await self._session.close()
+        self._closed = True
+        try:
+            await self._cancel_web_tasks()
+        finally:
+            if self._owns_session:
+                await self._session.close()
+
+    async def _cancel_web_tasks(self) -> None:
+        tasks = tuple(
+            task for task in (self._keepalive, self._renewal) if task is not None
+        )
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @property
     def user_id(self) -> Optional[int]:
@@ -106,6 +157,8 @@ class ChargePoint:
 
     @property
     def coulomb_token(self) -> Optional[str]:
+        if self._web is not None:
+            return self._web.state.coulomb_token
         cookies = self._session.cookie_jar.filter_cookies(
             URL(f"https://account{COOKIE_DOMAIN}/")
         )
@@ -123,6 +176,8 @@ class ChargePoint:
             self._session.cookie_jar.update_cookies(
                 cookie, response_url=URL(f"https://account{COOKIE_DOMAIN}/")
             )
+            if "cp-session-token" in self._request_headers:
+                self._request_headers["cp-session-token"] = parsed
         else:
             raise ValueError("empty session token provided")
 
@@ -131,19 +186,146 @@ class ChargePoint:
         return self._global_config
 
     async def _request(self, method: str, url: URL, **kwargs) -> aiohttp.ClientResponse:
-        _LOGGER.debug("[%s] %s", method, url)
+        if self._web is None:
+            return await self._request_once(method, url, **kwargs)
+
+        return await self._web_request(method, url, retry=True, **kwargs)
+
+    async def _web_request(
+        self, method: str, url: URL, *, retry: bool, **kwargs
+    ) -> aiohttp.ClientResponse:
+        async with self._web_gate:
+            await self._web_gate.wait_for(lambda: self._renewal is None or self._closed)
+            if self._closed:
+                raise RenewalUnavailable("ChargePoint client has closed")
+            if self._web_error is not None:
+                raise self._web_error
+            generation = self._web_generation
+            rejected = self.coulomb_token or ""
+            self._active_requests += 1
+        try:
+            return await self._request_once(method, url, **kwargs)
+        except InvalidSession:
+            pass
+        finally:
+            async with self._web_gate:
+                self._active_requests -= 1
+                self._web_gate.notify_all()
+
+        if retry:
+            await self._renew_web(generation, rejected)
+            return await self._web_request(method, url, retry=False, **kwargs)
+        error = RenewalRequired("ChargePoint rejected the renewed charger session")
+        await self._report_web_failure(error)
+        raise error
+
+    async def _renew_web(self, generation: int, rejected_token: str = "") -> None:
+        while True:
+            if self._closed:
+                raise RenewalUnavailable("ChargePoint client has closed")
+            if self._web_error is not None:
+                raise self._web_error
+            if rejected_token and generation != self._web_generation:
+                if self.coulomb_token != rejected_token:
+                    return
+            if self._renewal is None:
+                self._renewal = asyncio.create_task(self._refresh_web(rejected_token))
+                self._renewal.add_done_callback(
+                    lambda task: None if task.cancelled() else task.exception()
+                )
+            await asyncio.shield(self._renewal)
+            # A concurrent keepalive may only replace auth-session.
+            if not rejected_token or self.coulomb_token != rejected_token:
+                return
+
+    async def _refresh_web(self, rejected_token: str) -> None:
+        assert self._web is not None
+        try:
+            async with self._web_gate:
+                await self._web_gate.wait_for(lambda: self._active_requests == 0)
+            await self._web.before_attempt()
+            try:
+                state = await _refresh_web_session(
+                    self,
+                    self._web.state,
+                    mint=bool(rejected_token),
+                    rejected_token=rejected_token,
+                )
+                await self._save_web_state(state)
+            except RenewalError as error:
+                await self._report_web_failure(error)
+                raise
+            self._set_coulomb_token(state.coulomb_token)
+            if state.coulomb_token != self._web.state.coulomb_token:
+                self._web_generation += 1
+            self._web = WebRenewalConfig(
+                state,
+                self._web.before_attempt,
+                self._web.save_state,
+                self._web.on_failure,
+            )
+        finally:
+            async with self._web_gate:
+                self._renewal = None
+                self._web_gate.notify_all()
+
+    async def _save_web_state(self, state: WebSessionState) -> None:
+        assert self._web is not None
+        saving = asyncio.ensure_future(self._web.save_state(state))
+        try:
+            await asyncio.shield(saving)
+        except asyncio.CancelledError:
+            await asyncio.gather(saving, return_exceptions=True)
+            raise
+        except OSError:
+            raise RenewalUnavailable(
+                "Could not save the ChargePoint Web session"
+            ) from None
+
+    async def _report_web_failure(self, error: RenewalError) -> None:
+        assert self._web is not None
+        if isinstance(error, RenewalRequired):
+            if self._web_error is not None:
+                return
+            self._web_error = error
+        await self._web.on_failure(error)
+
+    async def _keep_web_session(self) -> None:
+        assert self._web is not None
+        retry_at = 0.0
+        while self._web_error is None:
+            due = max(self._web.state.checked_at + KEEPALIVE_INTERVAL, retry_at)
+            await asyncio.sleep(max(0, due - time()))
+            if self._web.state.checked_at + KEEPALIVE_INTERVAL > time():
+                continue
+            try:
+                await self._renew_web(self._web_generation)
+            except RenewalUnavailable:
+                retry_at = time() + 300
+            except RenewalRequired:
+                return
+
+    async def _request_once(
+        self, method: str, url: URL, **kwargs
+    ) -> aiohttp.ClientResponse:
+        _LOGGER.debug("ChargePoint request method=%s host=%s", method, url.host)
         headers = {**self._request_headers, **kwargs.pop("headers", {})}
+        if self._web is not None:
+            _valid_endpoint(url.with_query(None))
+            token = self._web.state.coulomb_token
+            if self._user_id is not None:
+                headers["cp-session-token"] = token
+            kwargs["cookies"] = {COULOMB_SESSION: token}
+            kwargs["allow_redirects"] = False
         response = await self._session.request(method, url, headers=headers, **kwargs)
 
         # ChargePoint servers return coulomb_sess with Max-Age=7200 on every response.
         # Re-set it without expiry so the cookie jar never evicts it.
         refreshed = response.cookies.get(COULOMB_SESSION)
-        if refreshed and refreshed.value:
+        if self._web is None and refreshed and refreshed.value:
             self._set_coulomb_token(refreshed.value)
 
         _LOGGER.debug("Status: %d", response.status)
-        _LOGGER.debug("Request Headers: %s", response.request_info.headers)
-        _LOGGER.debug("Response Headers: %s", response.headers)
 
         if response.status == 401:
             await response.release()
@@ -154,12 +336,10 @@ class ChargePoint:
             try:
                 body = await response.json(content_type=None)
                 if "url" in body:
-                    raise DatadomeCaptcha(
-                        body["url"], f"[{method}] {url} blocked by Datadome."
-                    )
+                    raise DatadomeCaptcha(body["url"], "Request blocked by Datadome.")
             except Exception:
                 pass
-            raise CommunicationError(response, f"FORBIDDEN: [{method}] {url}")
+            raise CommunicationError(response, "ChargePoint request forbidden")
 
         return response
 
@@ -167,12 +347,7 @@ class ChargePoint:
         self, response: aiohttp.ClientResponse, message: str
     ) -> None:
         if response.status != 200:
-            text = await response.text()
-            _LOGGER.error(
-                "status_code=%s err=%s",
-                response.status,
-                text,
-            )
+            _LOGGER.error("%s (HTTP %s)", message, response.status)
             raise CommunicationError(response=response, message=message)
 
     async def _init_account_parameters(self):
@@ -180,9 +355,7 @@ class ChargePoint:
         self._user_id = account.user.user_id
         if account.user.username != self._username:
             _LOGGER.warning(
-                "Username used for discovery (%s) does not match session (%s), using value from session.",
-                self._username,
-                account.user.username,
+                "ChargePoint discovery username differs from the account username",
             )
             self._username = account.user.username
 
@@ -204,9 +377,7 @@ class ChargePoint:
             "username": self._username,
             "password": password,
         }
-        _LOGGER.debug(
-            "Attempting client login (%s) with user: %s", login_url, self._username
-        )
+        _LOGGER.debug("Attempting ChargePoint password login")
         async with self._session.post(
             login_url, json=request, headers={"user-agent": self._user_agent}
         ) as login:
@@ -228,11 +399,7 @@ class ChargePoint:
                 except Exception:
                     pass
 
-            _LOGGER.error(
-                "Failed to get auth token! status_code=%s err=%s",
-                login.status,
-                await login.text(),
-            )
+            _LOGGER.error("ChargePoint password login failed (HTTP %s)", login.status)
             raise LoginError(login, "Failed to authenticate to ChargePoint!")
 
     async def login_with_sso_session(self, sso_jwt: str) -> None:
@@ -264,11 +431,15 @@ class ChargePoint:
 
         await self._raise_for_status(response, "Failed to log out!")
         await response.release()
+        if self._web is not None:
+            await self._cancel_web_tasks()
+            self._web = None
+            self._request_headers.pop("cp-session-token", None)
         self._session.cookie_jar.clear()
         self._user_id = None
 
     async def _get_configuration(self, username: str) -> GlobalConfiguration:
-        _LOGGER.debug("Discovering account region for username %s", username)
+        _LOGGER.debug("Discovering ChargePoint account region")
         request = {"username": username}
         response = await self._request("POST", DISCOVERY_API, json=request)
         await self._raise_for_status(

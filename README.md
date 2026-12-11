@@ -23,7 +23,9 @@ All client methods are `async` and must be called from an async context.
 
 ### Authentication
 
-Three authentication methods are supported. The client is created via the async factory `ChargePoint.create()`.
+The async factory `ChargePoint.create()` supports the existing password, charger session, and SSO token paths, plus opt-in renewable Web authentication.
+
+For renewable Web authentication, use `python_chargepoint.web_auth.begin_web_email_otp()` and `finish_web_email_otp()` to enroll with a ChargePoint email code. `enroll_web_with_password()` accepts a password for a single interactive enrollment. Store the returned `WebSessionState` privately and supply it to `ChargePoint.create(web_renewal=...)` through `WebRenewalConfig`. The persistence callback must await a durable write before returning. Call `await client.close()` to stop keepalive even when the client uses your own HTTP session.
 
 **Password:**
 ```python
