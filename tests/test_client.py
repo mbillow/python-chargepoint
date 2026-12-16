@@ -255,6 +255,26 @@ async def test_client_login_with_password_datadome(
     assert "captcha-delivery.com" in exc.value.captcha
 
 
+@pytest.mark.parametrize(
+    "payload,error",
+    [
+        ({"url": "https://geo.captcha-delivery.com/captcha/"}, DatadomeCaptcha),
+        ({"error": "forbidden"}, CommunicationError),
+        (["not", "a", "dict"], CommunicationError),
+    ],
+)
+async def test_request_403_datadome(
+    aioresponses, authenticated_client: ChargePoint, global_config, payload, error
+):
+    url = global_config.endpoints.accounts_endpoint / "v1/driver/profile/user"
+    aioresponses.get(url, status=403, payload=payload)
+
+    with pytest.raises(error) as exc:
+        await authenticated_client.get_account()
+
+    assert type(exc.value) is error
+
+
 async def test_client_login_with_sso(
     aioresponses,
     global_config_json: dict,

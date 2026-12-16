@@ -33,6 +33,7 @@ from .exceptions import (
 from .session import ChargingSession
 from .web_auth import (
     KEEPALIVE_INTERVAL,
+    RETRY_INTERVAL,
     RenewalError,
     RenewalRequired,
     RenewalUnavailable,
@@ -88,6 +89,7 @@ class ChargePoint:
         self._active_requests = 0
         self._web_generation = 0
         self._web_error: RenewalRequired | None = None
+        self._web_save_failed_at: float | None = None
         self._closed = False
 
         if session is not None:
@@ -206,18 +208,19 @@ class ChargePoint:
         try:
             return await self._request_once(method, url, **kwargs)
         except InvalidSession:
-            pass
+            if not retry:
+                # Renewal succeeded, so the Web sign-in is still valid. Report
+                # this request's 401 without disabling the client: the next
+                # rejected request mints again, and a lapsed sign-in surfaces
+                # from getSession as RenewalRequired.
+                raise
         finally:
             async with self._web_gate:
                 self._active_requests -= 1
                 self._web_gate.notify_all()
 
-        if retry:
-            await self._renew_web(generation, rejected)
-            return await self._web_request(method, url, retry=False, **kwargs)
-        error = RenewalRequired("ChargePoint rejected the renewed charger session")
-        await self._report_web_failure(error)
-        raise error
+        await self._renew_web(generation, rejected)
+        return await self._web_request(method, url, retry=False, **kwargs)
 
     async def _renew_web(self, generation: int, rejected_token: str = "") -> None:
         while True:
@@ -233,7 +236,14 @@ class ChargePoint:
                 self._renewal.add_done_callback(
                     lambda task: None if task.cancelled() else task.exception()
                 )
-            await asyncio.shield(self._renewal)
+            renewal = self._renewal
+            try:
+                await asyncio.shield(renewal)
+            except asyncio.CancelledError:
+                # close() cancelled the shared renewal; the caller was not.
+                if self._closed and renewal.cancelled():
+                    raise RenewalUnavailable("ChargePoint client has closed") from None
+                raise
             # A concurrent keepalive may only replace auth-session.
             if not rejected_token or self.coulomb_token != rejected_token:
                 return
@@ -251,10 +261,18 @@ class ChargePoint:
                     mint=bool(rejected_token),
                     rejected_token=rejected_token,
                 )
-                await self._save_web_state(state)
             except RenewalError as error:
                 await self._report_web_failure(error)
                 raise
+            # Persist before use so a crash cannot strand a rotated session. If
+            # the save fails, ChargePoint may already have rotated the old
+            # credentials, so use the new state anyway; the keepalive retries.
+            try:
+                await self._save_web_state(state)
+            except RenewalUnavailable as error:
+                save_error: RenewalUnavailable | None = error
+            else:
+                save_error = None
             self._set_coulomb_token(state.coulomb_token)
             if state.coulomb_token != self._web.state.coulomb_token:
                 self._web_generation += 1
@@ -264,6 +282,11 @@ class ChargePoint:
                 self._web.save_state,
                 self._web.on_failure,
             )
+            if save_error is None:
+                self._web_save_failed_at = None
+            else:
+                self._web_save_failed_at = time()
+                await self._report_web_failure(save_error)
         finally:
             async with self._web_gate:
                 self._renewal = None
@@ -277,7 +300,11 @@ class ChargePoint:
         except asyncio.CancelledError:
             await asyncio.gather(saving, return_exceptions=True)
             raise
-        except OSError:
+        except Exception as error:
+            _LOGGER.warning(
+                "Could not save the ChargePoint Web session (%s)",
+                type(error).__name__,
+            )
             raise RenewalUnavailable(
                 "Could not save the ChargePoint Web session"
             ) from None
@@ -288,22 +315,37 @@ class ChargePoint:
             if self._web_error is not None:
                 return
             self._web_error = error
-        await self._web.on_failure(error)
+        try:
+            await self._web.on_failure(error)
+        except Exception:
+            _LOGGER.exception("ChargePoint Web on_failure callback raised")
+
+    def _next_web_check(self) -> float:
+        assert self._web is not None
+        due = self._web.state.checked_at + KEEPALIVE_INTERVAL
+        if self._web_save_failed_at is not None:
+            due = min(due, self._web_save_failed_at + RETRY_INTERVAL)
+        return due
 
     async def _keep_web_session(self) -> None:
         assert self._web is not None
         retry_at = 0.0
         while self._web_error is None:
-            due = max(self._web.state.checked_at + KEEPALIVE_INTERVAL, retry_at)
-            await asyncio.sleep(max(0, due - time()))
-            if self._web.state.checked_at + KEEPALIVE_INTERVAL > time():
+            # Sleep in short steps so a save failure during a request-triggered
+            # renewal is retried without waiting for the next keepalive.
+            wait = max(self._next_web_check(), retry_at) - time()
+            if wait > 0:
+                await asyncio.sleep(min(wait, RETRY_INTERVAL))
                 continue
             try:
                 await self._renew_web(self._web_generation)
-            except RenewalUnavailable:
-                retry_at = time() + 300
             except RenewalRequired:
                 return
+            except RenewalUnavailable:
+                retry_at = time() + RETRY_INTERVAL
+            except Exception:
+                _LOGGER.exception("Unexpected error renewing ChargePoint Web session")
+                retry_at = time() + RETRY_INTERVAL
 
     async def _request_once(
         self, method: str, url: URL, **kwargs
@@ -335,10 +377,10 @@ class ChargePoint:
         if response.status == 403:
             try:
                 body = await response.json(content_type=None)
-                if "url" in body:
-                    raise DatadomeCaptcha(body["url"], "Request blocked by Datadome.")
             except Exception:
-                pass
+                body = None
+            if isinstance(body, dict) and "url" in body:
+                raise DatadomeCaptcha(body["url"], "Request blocked by Datadome.")
             raise CommunicationError(response, "ChargePoint request forbidden")
 
         return response

@@ -16,8 +16,10 @@ from yarl import URL
 
 from python_chargepoint import ChargePoint
 from python_chargepoint.constants import DISCOVERY_API
-from python_chargepoint.exceptions import LoginError
+from python_chargepoint.exceptions import InvalidSession, LoginError
 from python_chargepoint.web_auth import (
+    KEEPALIVE_INTERVAL,
+    RETRY_INTERVAL,
     RenewalRateLimited,
     RenewalRequired,
     RenewalUnavailable,
@@ -333,30 +335,135 @@ async def _running(client):
         await client.close()
 
 
-@pytest.mark.parametrize("save_error", [True, False])
-async def test_failed_save_or_replayed_401(
-    save_error,
-    aioresponses,
-    global_config_json,
-    global_config,
-    account_json,
-    state,
-    portal,
+async def test_replayed_401_raises_without_disabling_client(
+    aioresponses, global_config_json, global_config, account_json, state, portal
 ):
-    save = AsyncMock(side_effect=OSError if save_error else None)
+    config = WebRenewalConfig(state, AsyncMock(), AsyncMock(), AsyncMock())
+    client = await managed_client(
+        aioresponses, global_config_json, global_config, account_json, None, config
+    )
+    async with _running(client):
+        url = global_config.endpoints.accounts_endpoint / "test"
+        aioresponses.post(url, status=401)
+        aioresponses.post(url, status=401)
+        aioresponses.post(url, payload={})
+        portal_reply(aioresponses, portal)
+        with pytest.raises(InvalidSession):
+            await client._request("POST", url)
+        assert len(aioresponses.requests[("POST", url)]) == 2
+        assert client.coulomb_token == NEW_TOKEN
+        config.on_failure.assert_not_awaited()
+        assert client._web_error is None
+        await client._request("POST", url)
+
+
+async def test_failed_save_keeps_renewed_session_and_retries(
+    aioresponses, global_config_json, global_config, account_json, state, portal
+):
+    save = AsyncMock(side_effect=ValueError("not serializable"))
     config = WebRenewalConfig(state, AsyncMock(), save, AsyncMock())
     client = await managed_client(
         aioresponses, global_config_json, global_config, account_json, None, config
     )
     async with _running(client):
         url = global_config.endpoints.accounts_endpoint / "test"
-        aioresponses.post(url, status=401, repeat=True)
+        aioresponses.post(url, status=401)
+        aioresponses.post(url, payload={})
         portal_reply(aioresponses, portal)
-        with pytest.raises(RenewalUnavailable if save_error else RenewalRequired):
-            await client._request("POST", url)
-        assert len(aioresponses.requests[("POST", url)]) == (1 if save_error else 2)
-        assert client.coulomb_token == (OLD_TOKEN if save_error else NEW_TOKEN)
-        config.on_failure.assert_awaited_once()
+        await client._request("POST", url)
+        sent = aioresponses.requests[("POST", url)][1].kwargs["headers"]
+        assert sent["cp-session-token"] == NEW_TOKEN
+        assert client.coulomb_token == NEW_TOKEN
+        (error,), _ = config.on_failure.await_args
+        assert isinstance(error, RenewalUnavailable)
+        assert client._web_error is None
+        failed_at = client._web_save_failed_at
+        assert failed_at is not None
+        assert client._next_web_check() == failed_at + RETRY_INTERVAL
+
+        save.side_effect = None
+        portal_reply(aioresponses, portal, token=NEW_TOKEN)
+        await client._renew_web(client._web_generation)
+        save.assert_awaited_with(client._web.state)
+        assert client._web_save_failed_at is None
+        assert (
+            client._next_web_check()
+            == client._web.state.checked_at + KEEPALIVE_INTERVAL
+        )
+
+
+async def test_failure_callback_error_is_contained(
+    aioresponses, global_config_json, global_config, account_json, state, caplog
+):
+    on_failure = AsyncMock(side_effect=RuntimeError("callback broke"))
+    config = WebRenewalConfig(state, AsyncMock(), AsyncMock(), on_failure)
+    client = await managed_client(
+        aioresponses, global_config_json, global_config, account_json, None, config
+    )
+    async with _running(client):
+        error = RenewalRequired("sign in again")
+        await client._report_web_failure(error)
+        assert client._web_error is error
+    assert "on_failure callback raised" in caplog.text
+
+
+async def test_keepalive_survives_unexpected_errors(
+    aioresponses, global_config_json, global_config, account_json, state, caplog
+):
+    config = WebRenewalConfig(
+        replace(state, checked_at=0), AsyncMock(), AsyncMock(), AsyncMock()
+    )
+    attempts = 0
+    retried = asyncio.Event()
+
+    async def renew(_generation, _rejected=""):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("save_state bug")
+        if attempts == 2:
+            raise RenewalUnavailable("offline")
+        retried.set()
+        raise RenewalRequired("done")
+
+    with (
+        patch("python_chargepoint.client.RETRY_INTERVAL", 0.01),
+        patch.object(ChargePoint, "_renew_web", side_effect=renew),
+    ):
+        client = await managed_client(
+            aioresponses, global_config_json, global_config, account_json, None, config
+        )
+        async with _running(client):
+            await asyncio.wait_for(retried.wait(), 2)
+            await asyncio.wait_for(client._keepalive, 2)
+    assert attempts == 3
+    assert "Unexpected error renewing ChargePoint Web session" in caplog.text
+
+
+async def test_close_during_renewal_raises_renewal_unavailable(
+    aioresponses, global_config_json, global_config, account_json, state
+):
+    config = WebRenewalConfig(state, AsyncMock(), AsyncMock(), AsyncMock())
+    client = await managed_client(
+        aioresponses, global_config_json, global_config, account_json, None, config
+    )
+    url = global_config.endpoints.accounts_endpoint / "test"
+    aioresponses.get(url, status=401)
+    entered = asyncio.Event()
+
+    async def hang(*_args, **_kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    with patch("python_chargepoint.client._refresh_web_session", side_effect=hang):
+        request = asyncio.create_task(client._request("GET", url))
+        await asyncio.wait_for(entered.wait(), 2)
+        waiter = asyncio.create_task(client._request("GET", url))
+        await asyncio.sleep(0)
+        await client.close()
+        for task in (request, waiter):
+            with pytest.raises(RenewalUnavailable):
+                await asyncio.wait_for(task, 2)
 
 
 async def test_cancelled_waiter_does_not_leave_renewal_exception_unretrieved(

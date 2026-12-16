@@ -36,6 +36,7 @@ _WEB_HEADERS = {
     "Referer": "https://driver.chargepoint.com/",
 }
 KEEPALIVE_INTERVAL = 45 * 60
+RETRY_INTERVAL = 5 * 60
 
 
 class RenewalError(APIError):
