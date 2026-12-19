@@ -19,6 +19,51 @@ def test_electric_vehicle_from_json(electric_vehicle_json: dict):
     assert ev.dc_charging_speed == 150.0
     assert ev.image_url == "https://pytest.com"
     assert ev.primary_vehicle is True
+    assert ev.nickname == ""
+    assert ev.integration_source == ""
+    assert ev.vehicle_state is None
+
+
+def test_electric_vehicle_with_state_from_json(connected_vehicle_json: dict):
+    ev = ElectricVehicle.model_validate(connected_vehicle_json)
+
+    assert ev.id == 4242
+    assert ev.nickname == "Testmobile"
+    assert ev.integration_source == "SMART_CAR"
+    assert ev.make == "Pytest"
+
+    state = ev.vehicle_state
+    assert state is not None
+    assert state.vehicle_id == "00000000-0000-4000-8000-000000000000"
+    assert state.state_of_charge == 57.0
+    assert state.range_km == 185.0
+    assert state.battery_capacity == 82.0
+    assert state.odometer_km == 129634.0
+    assert state.charge_limit == 100.0
+    assert state.location is not None
+    assert state.location.latitude == 12.5
+    assert state.location.longitude == -45.25
+    assert state.location.location_type == "LAST_PARKED"
+
+
+def test_electric_vehicle_with_partial_state(connected_vehicle_json: dict):
+    connected_vehicle_json["nickname"] = None
+    connected_vehicle_json["vehicleState"] = {
+        "vehicleId": "abc",
+        "battery": {"stateOfCharge": 40.0, "nominalCapacity": None},
+        "odometer": None,
+    }
+    ev = ElectricVehicle.model_validate(connected_vehicle_json)
+
+    assert ev.nickname == ""
+    state = ev.vehicle_state
+    assert state is not None
+    assert state.state_of_charge == 40.0
+    assert state.range_km is None
+    assert state.battery_capacity is None
+    assert state.odometer_km is None
+    assert state.charge_limit is None
+    assert state.location is None
 
 
 def test_account_from_json(account_json: dict):
