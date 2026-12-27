@@ -132,6 +132,7 @@ class _ChargingStatusData(BaseModel):
     device_id: int = 0
     device_name: str = ""
     charging_state: str = Field("", alias="current_charging")
+    state_reason: Optional[str] = None
     charging_time: int = 0
     energy_kwh: float = 0.0
     miles_added: float = 0.0
@@ -181,6 +182,7 @@ class ChargingSession:
     device_id: int = 0
     device_name: str = ""
     charging_state: str = ""
+    state_reason: Optional[str] = None
     charging_time: int = 0
     energy_kwh: float = 0.0
     miles_added: float = 0.0
