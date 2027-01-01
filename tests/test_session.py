@@ -1,4 +1,5 @@
 import logging
+from dataclasses import replace
 from datetime import datetime
 from typing import Optional
 
@@ -154,6 +155,41 @@ async def test_get_charging_session_error_body(
 
     with pytest.raises(CommunicationError):
         await authenticated_client.get_charging_session(session_id=1)
+
+
+@pytest.mark.parametrize("charging_status", [{}, None])
+async def test_get_charging_session_empty_status(
+    aioresponses, authenticated_client: ChargePoint, charging_status: Optional[dict]
+):
+    aioresponses.post(
+        authenticated_client.global_config.endpoints.internal_api_gateway_endpoint
+        / "driver-bff/v1/sessions/1",
+        status=200,
+        payload={"charging_status": charging_status},
+    )
+
+    with pytest.raises(CommunicationError) as exc:
+        await authenticated_client.get_charging_session(session_id=1)
+
+    assert exc.value.message == "Failed to get charging session data."
+
+
+async def test_refresh_empty_status_keeps_session_data(
+    aioresponses, global_config: GlobalConfiguration, charging_session: ChargingSession
+):
+    before = replace(charging_session)
+    aioresponses.post(
+        global_config.endpoints.internal_api_gateway_endpoint
+        / "driver-bff/v1/sessions/1",
+        status=200,
+        payload={"charging_status": {}},
+    )
+
+    with pytest.raises(CommunicationError):
+        await charging_session.async_refresh()
+
+    assert charging_session.device_id == 1
+    assert replace(charging_session) == before
 
 
 async def test_get_charging_session_no_utility(
